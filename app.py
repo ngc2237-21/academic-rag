@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import streamlit as st
 from dotenv import load_dotenv
@@ -6,6 +7,81 @@ from openai import OpenAI
 from rag import ingest_pdf, retrieve, retrieve_and_rerank, collection, list_documents, delete_document
 
 load_dotenv()
+
+# ── LaTeX 数学公式渲染处理 ────────────────────────────────────────
+# 匹配 LaTeX 数学命令: \命令名 + 可选的大括号参数 + 可选的下标/上标
+_LATEX_CMD = (
+    r'\\(?:'
+    # 希腊字母
+    r'alpha|beta|gamma|delta|epsilon|zeta|eta|theta|iota|kappa|lambda|mu|nu|xi|'
+    r'pi|rho|sigma|tau|upsilon|phi|chi|psi|omega|'
+    r'Alpha|Beta|Gamma|Delta|Epsilon|Zeta|Eta|Theta|Iota|Kappa|Lambda|Mu|'
+    r'Nu|Xi|Pi|Rho|Sigma|Tau|Upsilon|Phi|Chi|Psi|Omega|'
+    r'varepsilon|vartheta|varpi|varrho|varsigma|varphi|'
+    # 数学符号
+    r'forall|exists|nexists|in|notin|ni|subset|subseteq|supset|supseteq|'
+    r'cap|cup|emptyset|varnothing|infty|partial|nabla|'
+    r'approx|sim|simeq|equiv|propto|neq|leq|geq|ll|gg|'
+    r'cdot|times|div|pm|mp|oplus|ominus|otimes|oslash|odot|'
+    r'to|rightarrow|leftarrow|Rightarrow|Leftarrow|Leftrightarrow|leftrightarrow|'
+    r'mapsto|longrightarrow|Longrightarrow|longmapsto|hookrightarrow|'
+    r'uparrow|downarrow|updownarrow|Uparrow|Downarrow|Updownarrow|'
+    r'langle|rangle|lceil|rceil|lfloor|rfloor|llbracket|rrbracket|'
+    r'mid|nmid|parallel|nparallel|perp|'
+    r'cong|asymp|doteq|bowtie|propto|'
+    r'prec|succ|preceq|succeq|precneq|succneq|'
+    r'setminus|smallsetminus|'
+    r'wedge|vee|neg|lnot|land|lor|'
+    r'implies|iff|'
+    r'aleph|hbar|imath|jmath|ell|wp|Re|Im|mho|'
+    r'smile|frown|vdash|dashv|models|'
+    r'star|ast|circ|bullet|diamond|triangle|angle|measuredangle|'
+    r'sphericalangle|backslash|square|checkmark|maltese|diagup|diagdown|'
+    # 数学函数
+    r'sin|cos|tan|cot|sec|csc|arcsin|arccos|arctan|'
+    r'sinh|cosh|tanh|coth|'
+    r'log|ln|lg|exp|lim|max|min|sup|inf|det|dim|gcd|hom|ker|Pr|arg|deg|'
+    r'mod|bmod|pmod|'
+    # 装饰
+    r'hat|tilde|bar|vec|dot|ddot|breve|check|acute|grave|'
+    r'widehat|widetilde|overline|underline|overrightarrow|overleftarrow|'
+    # 大型运算符
+    r'sum|prod|int|oint|iint|iiint|iiiint|bigcup|bigcap|bigvee|bigwedge|'
+    r'bigoplus|bigotimes|bigodot|bigsqcup|coprod|oint|idotsint|'
+    # 其他常用
+    r'frac|sqrt|binom|tbinom|dbinom|'
+    r'mathbb|mathcal|mathbf|mathit|mathrm|mathsf|mathtt|mathfrak|mathscr|'
+    r'left|right|middle|big|Big|bigg|Bigg|'
+    r'begin|end|'
+    r'ldots|cdots|vdots|ddots|hdots|dots|'
+    r'text|textbf|textit|textsf|texttt|textrm|textnormal|textup|textit|'
+    r'operatorname|DeclareMathOperator|'
+    r'|'
+    r')'
+    r'(?:\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\})*'  # 可选的大括号参数
+    r'(?:[ ]*(?:_\{(?:[^{}]|\{[^{}]*\})*\}|\^\{[^{}]*\}))*'  # 可选下标/上标
+)
+
+_LATEX_RE = re.compile(_LATEX_CMD)
+
+
+def _wrap_latex_math(text: str) -> str:
+    """将文本中的 LaTeX 数学命令用 $...$ 包裹，使 Streamlit 能正确渲染。"""
+    # 按已存在的数学环境和代码块分割，避免重复包裹
+    parts = re.split(
+        r'(\$\$[\s\S]*?\$\$|\$[^$\n]{1,400}?\$|```[\s\S]*?```)',
+        text,
+    )
+
+    result = []
+    for part in parts:
+        if part.startswith("$") or part.startswith("```"):
+            result.append(part)
+        else:
+            # 将找到的 LaTeX 数学表达式逐个包裹在 $...$ 中
+            result.append(_LATEX_RE.sub(r"$\g<0>$", part))
+
+    return "".join(result)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PAPERS_DIR = os.path.join(BASE_DIR, "papers")
@@ -17,6 +93,9 @@ CHAT_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
 SYSTEM_PROMPT = (
     "你是一个学术助手，只根据提供的论文片段回答问题。"
     "如果片段中没有相关信息，请明确说明无法从已有论文中找到答案，不要编造内容。"
+    "重要格式要求：回答中出现的所有数学符号和公式必须用 $...$（行内公式）或 $$...$$（独立公式）包裹，"
+    "例如 $\\forall z \\in [d]$、$\\mathcal{O}(n^2)$、$\\frac{1}{2}$。"
+    "不要输出未经 $ 包裹的 LaTeX 命令。"
 )
 
 st.set_page_config(page_title="学术 RAG", layout="wide")
@@ -78,6 +157,7 @@ if query := st.chat_input("输入问题..."):
         else:
             context = "\n\n---\n\n".join(chunks)
             api_messages = [
+
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": f"参考以下论文片段：\n\n{context}\n\n问题：{query}"},
             ]
@@ -88,6 +168,7 @@ if query := st.chat_input("输入问题..."):
                 ):
                     yield chunk.choices[0].delta.content or ""
 
-            response = st.latex("你好")
+            response = st.write_stream(_stream())
+            response = _wrap_latex_math(response)
 
     st.session_state.messages.append({"role": "assistant", "content": response})
