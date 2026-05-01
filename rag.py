@@ -1,0 +1,111 @@
+import os
+import fitz  # PyMuPDF
+import chromadb
+import ollama
+#from sentence_transformers import CrossEncoder
+from FlagEmbedding import FlagReranker
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CHROMA_PATH = os.path.join(BASE_DIR, "chroma_db")
+PAPERS_PATH = os.path.join(BASE_DIR, "papers")
+EMBED_MODEL = "bge-m3"
+COLLECTION_NAME = "academic_papers"
+
+_reranker = FlagReranker('C:/Users/NGC2237/.cache/modelscope/hub/models/BAAI/bge-reranker-v2-m3', use_fp16=True)
+
+client = chromadb.PersistentClient(path=CHROMA_PATH)
+collection = client.get_or_create_collection(COLLECTION_NAME)
+splitter = RecursiveCharacterTextSplitter(
+    chunk_size=1000,
+    chunk_overlap=150,
+    separators=["\n\n", "\n", "。", ".", " "],
+)
+
+
+def extract_text(pdf_path: str) -> str:
+    doc = fitz.open(pdf_path)
+    return "\n".join(page.get_text() for page in doc)
+
+
+def embed(texts: list[str]) -> list[list[float]]:
+    return [ollama.embeddings(model=EMBED_MODEL, prompt=t)["embedding"] for t in texts]
+
+
+def ingest_pdf(pdf_path: str) -> int:
+    filename = os.path.basename(pdf_path)
+    if collection.get(where={"source": filename})["ids"]:
+        return 0
+    text = extract_text(pdf_path)
+    chunks = splitter.split_text(text)
+    ids = [f"{filename}_{i}" for i in range(len(chunks))]
+    collection.add(
+        ids=ids,
+        embeddings=embed(chunks),
+        documents=chunks,
+        metadatas=[{"source": filename} for _ in chunks],
+    )
+    return len(chunks)
+
+
+def ingest_all() -> dict:
+    os.makedirs(PAPERS_PATH, exist_ok=True)
+    return {f: ingest_pdf(os.path.join(PAPERS_PATH, f))
+            for f in os.listdir(PAPERS_PATH) if f.endswith(".pdf")}
+
+
+def retrieve(query: str, n_results: int = 5) -> list[str]:
+    q_embed = embed([query])[0]
+    results = collection.query(query_embeddings=[q_embed], n_results=n_results)
+    return results["documents"][0]
+
+
+def list_documents() -> list[dict]:
+    results = collection.get(include=["metadatas"])
+    counts: dict[str, int] = {}
+    for m in (results["metadatas"] or []):
+        counts[m["source"]] = counts.get(m["source"], 0) + 1
+    return [{"文件名": k, "段落数": v} for k, v in sorted(counts.items())]
+
+
+def delete_document(filename: str) -> int:
+    existing = collection.get(where={"source": filename})
+    if not existing["ids"]:
+        return 0
+    count = len(existing["ids"])
+    collection.delete(ids=existing["ids"])
+    pdf_path = os.path.join(PAPERS_PATH, filename)
+    if os.path.exists(pdf_path):
+        os.remove(pdf_path)
+    return count
+
+
+def _generate_query_variants(query: str, llm_client, model: str) -> list[str]:
+    resp = llm_client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": f"为以下问题生成3个不同的检索查询变体，每行一个，不要编号：\n{query}"}],
+        stream=False,
+    )
+    lines = [l.strip() for l in resp.choices[0].message.content.strip().splitlines() if l.strip()]
+    return list(dict.fromkeys([query] + lines[:3]))
+
+
+def _rerank(query: str, documents: list[str], top_n: int = 5) -> list[str]:
+    pairs = [[query, doc] for doc in documents]
+    scores = _reranker.compute_score(pairs, normalize=True)
+    scored = [(float(s), d) for s, d in zip(scores, documents) if float(s) >= 0.1]
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [d for _, d in scored[:top_n]]
+
+
+def retrieve_and_rerank(query: str, llm_client, model: str, n_results: int = 5) -> list[str]:
+    variants = _generate_query_variants(query, llm_client, model)
+    seen, candidates = set(), []
+    for q in variants:
+        for doc in retrieve(q, n_results=5):
+            if doc not in seen:
+                seen.add(doc)
+                candidates.append(doc)
+    if not candidates:
+        return []
+    return _rerank(query, candidates, top_n=n_results)
