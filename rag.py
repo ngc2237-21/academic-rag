@@ -264,6 +264,41 @@ def _route_by_abstracts(query: str, top_k: int = 3) -> list[str]:
     return [m["source"] for m in results["metadatas"][0]]
 
 
+def rename_document(old_name: str, new_name: str) -> bool:
+    """Rename a document's file and update all metadata. Returns True on success."""
+    if not new_name.endswith(".pdf"):
+        new_name += ".pdf"
+    if old_name == new_name:
+        return False
+
+    old_path = os.path.join(PAPERS_PATH, old_name)
+    new_path = os.path.join(PAPERS_PATH, new_name)
+    if not os.path.exists(old_path):
+        return False
+    if os.path.exists(new_path):
+        return False
+
+    os.rename(old_path, new_path)
+
+    # Update chunk metadatas
+    existing = collection.get(where={"source": old_name})
+    if existing["ids"]:
+        collection.update(
+            ids=existing["ids"],
+            metadatas=[{"source": new_name}] * len(existing["ids"]),
+        )
+
+    # Update abstract metadatas
+    abs_existing = abstract_collection.get(where={"source": old_name})
+    if abs_existing["ids"]:
+        abstract_collection.update(
+            ids=abs_existing["ids"],
+            metadatas=[{"source": new_name}] * len(abs_existing["ids"]),
+        )
+
+    return True
+
+
 def list_documents() -> list[dict]:
     results = collection.get(include=["metadatas"])
     counts: dict[str, int] = {}

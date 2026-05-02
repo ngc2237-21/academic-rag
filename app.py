@@ -7,7 +7,7 @@ import time
 import streamlit as st
 from dotenv import load_dotenv
 from openai import OpenAI
-from rag import ingest_pdf, retrieve, retrieve_and_rerank, collection, abstract_collection, list_documents, delete_document
+from rag import ingest_pdf, retrieve, retrieve_and_rerank, collection, abstract_collection, list_documents, delete_document, rename_document
 
 load_dotenv()
 
@@ -177,6 +177,21 @@ with st.sidebar:
                     else:
                         st.error(f"PDF 文件不存在: {pdf_path}")
 
+        st.divider()
+        st.subheader("重命名文档")
+        to_rename = st.selectbox("选择要重命名的文档", [d["文件名"] for d in docs], key="rename_select")
+        new_name = st.text_input("新文件名", key="rename_input", placeholder="输入新文件名（可选 .pdf 后缀）")
+        if st.button("确认重命名", use_container_width=True):
+            if not new_name.strip():
+                st.error("请输入新文件名。")
+            elif rename_document(to_rename, new_name.strip()):
+                st.success(f"已重命名为 {new_name.strip() if new_name.strip().endswith('.pdf') else new_name.strip() + '.pdf'}")
+                st.rerun()
+            else:
+                st.error("重命名失败：文件不存在、目标文件名已存在，或新旧名称相同。")
+
+        st.divider()
+        st.subheader("删除文档")
         to_delete = st.selectbox("选择要删除的文档", [d["文件名"] for d in docs])
         if st.button("删除选中文档", type="primary", use_container_width=True):
             count = delete_document(to_delete)
