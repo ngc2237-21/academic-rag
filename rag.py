@@ -1,5 +1,6 @@
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import fitz  # PyMuPDF
 import chromadb
 import ollama
@@ -141,17 +142,21 @@ def retrieve_and_rerank(query: str, llm_client, model: str, n_results: int = 5,
                     timings["variants"],
                     {"variants": variants})
 
-    # 阶段 2: 向量检索
+    # 阶段 2: 向量检索（并行）
     t0 = time.perf_counter()
-    seen, candidates = set(), []
-    for i, q in enumerate(variants):
-        if on_progress:
-            on_progress("retrieval", "running",
-                        f"正在查询向量库 ({i + 1}/{len(variants)})...")
-        for doc in retrieve(q, n_results=5):
-            if doc not in seen:
-                seen.add(doc)
-                candidates.append(doc)
+    if on_progress:
+        on_progress("retrieval", "running",
+                    f"正在并行查询向量库 ({len(variants)} 个变体)...")
+
+    with ThreadPoolExecutor(max_workers=len(variants)) as executor:
+        futures = {executor.submit(retrieve, q, 5): q for q in variants}
+        seen, candidates = set(), []
+        for future in as_completed(futures):
+            for doc in future.result():
+                if doc not in seen:
+                    seen.add(doc)
+                    candidates.append(doc)
+
     timings["retrieval"] = round(time.perf_counter() - t0, 2)
     if on_progress:
         on_progress("retrieval", "done",
