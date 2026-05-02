@@ -5,7 +5,7 @@ import time
 import streamlit as st
 from dotenv import load_dotenv
 from openai import OpenAI
-from rag import ingest_pdf, retrieve, retrieve_and_rerank, collection, list_documents, delete_document
+from rag import ingest_pdf, retrieve, retrieve_and_rerank, collection, abstract_collection, list_documents, delete_document
 
 load_dotenv()
 
@@ -155,7 +155,7 @@ with st.sidebar:
     else:
         st.info("知识库为空，请先上传论文。")
 
-    st.caption(f"知识库共 {collection.count()} 个片段")
+    st.caption(f"知识库共 {collection.count()} 个片段，{abstract_collection.count()} 篇论文摘要")
 
 def _get_memory_context():
     """返回 (summary, recent_messages) 用于构建 prompt 和检索"""

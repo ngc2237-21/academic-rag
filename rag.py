@@ -1,4 +1,5 @@
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import fitz  # PyMuPDF
@@ -13,17 +14,185 @@ CHROMA_PATH = os.path.join(BASE_DIR, "chroma_db")
 PAPERS_PATH = os.path.join(BASE_DIR, "papers")
 EMBED_MODEL = "bge-m3"
 COLLECTION_NAME = "academic_papers"
+ABSTRACT_COLLECTION_NAME = "paper_abstracts"
+
+# ── Section detection patterns ──────────────────────────────────────
+_ABS_PATTERNS = [
+    re.compile(r'^摘要\s*$'),
+    re.compile(r'^Abstract\s*$'),
+]
+_TOC_PATTERNS = [
+    re.compile(r'^目录\s*$'),
+    re.compile(r'^Contents\s*$', re.IGNORECASE),
+    re.compile(r'^Table\s+of\s+Contents\s*$', re.IGNORECASE),
+]
+_ACK_PATTERNS = [
+    re.compile(r'^致谢\s*$'),
+    re.compile(r'^Acknowledgments?\s*$'),
+    re.compile(r'^ACKNOWLEDGMENTS?\s*$'),
+    re.compile(r'^Acknowledgements?\s*$'),
+]
+_REF_PATTERNS = [
+    re.compile(r'^参考文献\s*$'),
+    re.compile(r'^References\s*$'),
+    re.compile(r'^REFERENCES\s*$'),
+    re.compile(r'^Bibliography\s*$', re.IGNORECASE),
+]
+_APP_PATTERNS = [
+    re.compile(r'^附录\s*$'),
+    re.compile(r'^Appendix(?:\s+[A-Z])?\s*$', re.IGNORECASE),
+    re.compile(r'^APPENDIX(?:\s+[A-Z])?\s*$'),
+    re.compile(r'^Appendices\s*$', re.IGNORECASE),
+    re.compile(r'^Supplementary\s+Material', re.IGNORECASE),
+]
+# Dotted TOC leaders: "....." or "。。。。。。"
+_TOC_DOTS = re.compile(r'[.。·]{3,}')
+# Page number artifacts: "- I -", "- 1 -"
+_PAGE_NUM = re.compile(r'^[-]+\s*(?:\d+|I{1,3}|[IVX]+|[A-Z])\s*[-]+\s*$')
+# Section header-like lines for TOC end detection and abstract termination
+_CONTENT_HEADER = re.compile(
+    r'^(?:'
+    r'第[一二三四五六七八九十百千]+章'
+    r'|前言|绪论|引言'
+    r'|[1-9]\d*[\.\s\)]\s*\S'
+    r'|Introduction\b'
+    r'|Related\s+Work\b'
+    r'|Background\b'
+    r'|Method\b'
+    r'|Approach\b'
+    r'|Algorithm\b'
+    r'|Experiment\b'
+    r'|Conclusion\b'
+    r'|Discussion\b'
+    r')',
+    re.IGNORECASE,
+)
+_ABS_TERMINAL = re.compile(
+    r'^(?:Keywords?\s*:?|关键词|CCS\s+Concepts|AMS\s+Subject|索引|ACM\s+Reference)',
+    re.IGNORECASE,
+)
 
 _reranker = FlagReranker('C:/Users/NGC2237/.cache/modelscope/hub/models/BAAI/bge-reranker-v2-m3', use_fp16=True)
 _reranker.model = _reranker.model.cuda().half()
 
 client = chromadb.PersistentClient(path=CHROMA_PATH)
 collection = client.get_or_create_collection(COLLECTION_NAME)
+abstract_collection = client.get_or_create_collection(ABSTRACT_COLLECTION_NAME)
 splitter = RecursiveCharacterTextSplitter(
     chunk_size=1000,
     chunk_overlap=150,
     separators=["\n\n", "\n", "。", ".", " "],
 )
+
+
+# ── Section extraction & cleaning ───────────────────────────────────
+def _any_match(s: str, patterns: list[re.Pattern]) -> bool:
+    return any(p.match(s) for p in patterns)
+
+
+def extract_abstract(text: str) -> str | None:
+    """Extract the abstract from paper text. Returns None if not found."""
+    lines = text.split('\n')
+    n = len(lines)
+    search_end = max(int(n * 0.3) + 50, min(100, n))
+
+    # Find abstract heading
+    abs_start = None
+    for i in range(search_end):
+        if _any_match(lines[i].strip(), _ABS_PATTERNS):
+            abs_start = i + 1
+            break
+
+    if abs_start is None:
+        # Fallback: first ~1500 chars of meaningful text (skip title-page artifacts)
+        parts = []
+        chars = 0
+        for line in lines:
+            s = line.strip()
+            if not s or len(s) < 2:
+                continue
+            if _PAGE_NUM.match(s):
+                continue
+            parts.append(s)
+            chars += len(s)
+            if chars >= 1500:
+                break
+        result = '\n'.join(parts).strip()
+        return result if len(result) > 50 else None
+
+    # Extract until terminal condition
+    abstract_lines = []
+    for i in range(abs_start, n):
+        s = lines[i].strip()
+        if not s:
+            continue
+        if _ABS_TERMINAL.match(s):
+            break
+        if _CONTENT_HEADER.match(s):
+            break
+        if _PAGE_NUM.match(s):
+            break
+        abstract_lines.append(s)
+
+    result = '\n'.join(abstract_lines).strip()
+    return result if len(result) > 50 else None
+
+
+def clean_paper_text(text: str) -> str:
+    """Remove TOC, acknowledgments, appendix, and references from paper text."""
+    lines = text.split('\n')
+    n = len(lines)
+
+    # Phase 1: Remove TOC (near the beginning)
+    toc_start = None
+    for i in range(min(int(n * 0.3), 200)):
+        if _any_match(lines[i].strip(), _TOC_PATTERNS):
+            toc_start = i
+            break
+
+    if toc_start is not None:
+        for i in range(toc_start + 1, min(toc_start + 200, n)):
+            s = lines[i].strip()
+            if not s:
+                continue
+            if _TOC_DOTS.search(s):
+                continue  # TOC entry with dotted leader
+            if re.match(r'^[-]?\s*\d+\s*[-]?$', s):
+                continue  # Page number
+            if _CONTENT_HEADER.match(s):
+                lines = lines[:toc_start] + lines[i:]
+                n = len(lines)
+                break
+
+    # Phase 2: Truncate at first back-matter section in latter half
+    half = n // 2
+    cut_at = None
+
+    for i in range(half, n):
+        s = lines[i].strip()
+        if len(s) > 60:
+            continue  # Length gate: section headers are short
+
+        # Handle split "致" / "谢" across consecutive lines
+        if s == '致' and i + 1 < n and lines[i + 1].strip() == '谢':
+            if not _TOC_DOTS.search(lines[i + 1]):
+                cut_at = i
+                break
+
+        if _any_match(s, _ACK_PATTERNS):
+            cut_at = i
+            break
+        if _any_match(s, _APP_PATTERNS):
+            cut_at = i
+            break
+        if _any_match(s, _REF_PATTERNS):
+            cut_at = i
+            break
+
+    if cut_at is not None:
+        lines = lines[:cut_at]
+
+    return '\n'.join(lines).strip()
 
 
 def extract_text(pdf_path: str) -> str:
@@ -39,8 +208,27 @@ def ingest_pdf(pdf_path: str) -> int:
     filename = os.path.basename(pdf_path)
     if collection.get(where={"source": filename})["ids"]:
         return 0
+
     text = extract_text(pdf_path)
-    chunks = splitter.split_text(text)
+
+    # Extract and store abstract
+    abstract = extract_abstract(text)
+    if abstract:
+        existing = abstract_collection.get(where={"source": filename})
+        if existing["ids"]:
+            abstract_collection.delete(ids=existing["ids"])
+        abstract_collection.add(
+            ids=[f"{filename}_abstract"],
+            embeddings=embed([abstract]),
+            documents=[abstract],
+            metadatas=[{"source": filename}],
+        )
+
+    # Clean unwanted sections, then chunk body text
+    cleaned = clean_paper_text(text)
+    chunks = splitter.split_text(cleaned)
+    if not chunks:
+        return 0
     ids = [f"{filename}_{i}" for i in range(len(chunks))]
     collection.add(
         ids=ids,
@@ -63,6 +251,20 @@ def retrieve(query: str, n_results: int = 5) -> list[str]:
     return results["documents"][0]
 
 
+def _route_by_abstracts(query: str, top_k: int = 3) -> list[str]:
+    """Stage 1 retrieval: find relevant papers by abstract similarity."""
+    if abstract_collection.count() == 0:
+        return []
+    q_embed = embed([query])[0]
+    results = abstract_collection.query(
+        query_embeddings=[q_embed],
+        n_results=min(top_k, abstract_collection.count()),
+    )
+    if not results["metadatas"] or not results["metadatas"][0]:
+        return []
+    return [m["source"] for m in results["metadatas"][0]]
+
+
 def list_documents() -> list[dict]:
     results = collection.get(include=["metadatas"])
     counts: dict[str, int] = {}
@@ -77,6 +279,10 @@ def delete_document(filename: str) -> int:
         return 0
     count = len(existing["ids"])
     collection.delete(ids=existing["ids"])
+    # Also delete abstract entry
+    abs_existing = abstract_collection.get(where={"source": filename})
+    if abs_existing["ids"]:
+        abstract_collection.delete(ids=abs_existing["ids"])
     pdf_path = os.path.join(PAPERS_PATH, filename)
     if os.path.exists(pdf_path):
         os.remove(pdf_path)
@@ -142,14 +348,35 @@ def retrieve_and_rerank(query: str, llm_client, model: str, n_results: int = 5,
                     timings["variants"],
                     {"variants": variants})
 
-    # 阶段 2: 向量检索（并行）
+    # 阶段 2: 摘要路由 — 找到相关论文
     t0 = time.perf_counter()
+    if on_progress:
+        on_progress("abstract_routing", "running", "正在通过摘要检索相关论文...")
+    target_sources = _route_by_abstracts(query, top_k=3)
+    timings["abstract_routing"] = round(time.perf_counter() - t0, 2)
+    if on_progress:
+        if target_sources:
+            msg = f"摘要路由 — 匹配 {len(target_sources)} 篇论文，缩小检索范围"
+        else:
+            msg = "摘要路由 — 无匹配，回退全库检索"
+        on_progress("abstract_routing", "done", msg, timings["abstract_routing"])
+
+    # 阶段 3: 向量检索（并行，可选按论文过滤）
+    t0 = time.perf_counter()
+    where_clause = {"source": {"$in": target_sources}} if target_sources else None
     if on_progress:
         on_progress("retrieval", "running",
                     f"正在并行查询向量库 ({len(variants)} 个变体)...")
 
+    def _retrieve_one(q: str) -> list[str]:
+        q_embed = embed([q])[0]
+        results = collection.query(
+            query_embeddings=[q_embed], n_results=5, where=where_clause,
+        )
+        return results["documents"][0]
+
     with ThreadPoolExecutor(max_workers=len(variants)) as executor:
-        futures = {executor.submit(retrieve, q, 5): q for q in variants}
+        futures = {executor.submit(_retrieve_one, q): q for q in variants}
         seen, candidates = set(), []
         for future in as_completed(futures):
             for doc in future.result():
@@ -164,7 +391,7 @@ def retrieve_and_rerank(query: str, llm_client, model: str, n_results: int = 5,
                     timings["retrieval"],
                     {"candidates": len(candidates)})
 
-    # 阶段 3: 重排序
+    # 阶段 4: 重排序
     t0 = time.perf_counter()
     if not candidates:
         final = []
