@@ -143,7 +143,12 @@ if "summarized_idx" not in st.session_state:
 with st.sidebar:
     st.header("论文管理")
 
-    uploaded_files = st.file_uploader("上传 PDF", type="pdf", accept_multiple_files=True)
+    if "uploader_key" not in st.session_state:
+        st.session_state.uploader_key = 0
+    uploaded_files = st.file_uploader(
+        "上传 PDF", type="pdf", accept_multiple_files=True,
+        key=f"pdf_uploader_{st.session_state.uploader_key}",
+    )
     if st.button("导入知识库", use_container_width=True):
         if not uploaded_files:
             st.warning("未选择文件。")
@@ -156,6 +161,7 @@ with st.sidebar:
                 count = ingest_pdf(dest)
                 msgs.append(f"{f.name}: {'已存在，跳过' if count == 0 else f'导入 {count} 个片段'}")
             st.success("\n".join(msgs))
+            st.session_state.uploader_key += 1
             st.rerun()
 
     st.divider()
@@ -177,26 +183,46 @@ with st.sidebar:
                     else:
                         st.error(f"PDF 文件不存在: {pdf_path}")
 
-        st.divider()
-        st.subheader("重命名文档")
-        to_rename = st.selectbox("选择要重命名的文档", [d["文件名"] for d in docs], key="rename_select")
-        new_name = st.text_input("新文件名", key="rename_input", placeholder="输入新文件名（可选 .pdf 后缀）")
-        if st.button("确认重命名", use_container_width=True):
-            if not new_name.strip():
-                st.error("请输入新文件名。")
-            elif rename_document(to_rename, new_name.strip()):
-                st.success(f"已重命名为 {new_name.strip() if new_name.strip().endswith('.pdf') else new_name.strip() + '.pdf'}")
-                st.rerun()
-            else:
-                st.error("重命名失败：文件不存在、目标文件名已存在，或新旧名称相同。")
+        # ── 重命名 & 删除按需展开 ──────────────────────────
+        if "show_rename" not in st.session_state:
+            st.session_state.show_rename = False
+        if "show_delete" not in st.session_state:
+            st.session_state.show_delete = False
 
-        st.divider()
-        st.subheader("删除文档")
-        to_delete = st.selectbox("选择要删除的文档", [d["文件名"] for d in docs])
-        if st.button("删除选中文档", type="primary", use_container_width=True):
-            count = delete_document(to_delete)
-            st.success(f"已删除《{to_delete}》，移除 {count} 个片段。")
-            st.rerun()
+        col_a, col_b = st.columns(2)
+        with col_a:
+            if st.button("✏️ 重命名", use_container_width=True):
+                st.session_state.show_rename = not st.session_state.show_rename
+                st.session_state.show_delete = False
+        with col_b:
+            if st.button("🗑️ 删除", use_container_width=True):
+                st.session_state.show_delete = not st.session_state.show_delete
+                st.session_state.show_rename = False
+
+        if st.session_state.show_rename:
+            st.divider()
+            st.subheader("重命名文档")
+            to_rename = st.selectbox("选择要重命名的文档", [d["文件名"] for d in docs], key="rename_select")
+            new_name = st.text_input("新文件名", key="rename_input", placeholder="输入新文件名（可选 .pdf 后缀）")
+            if st.button("确认重命名", use_container_width=True):
+                if not new_name.strip():
+                    st.error("请输入新文件名。")
+                elif rename_document(to_rename, new_name.strip()):
+                    st.success(f"已重命名为 {new_name.strip() if new_name.strip().endswith('.pdf') else new_name.strip() + '.pdf'}")
+                    st.session_state.show_rename = False
+                    st.rerun()
+                else:
+                    st.error("重命名失败：文件不存在、目标文件名已存在，或新旧名称相同。")
+
+        if st.session_state.show_delete:
+            st.divider()
+            st.subheader("删除文档")
+            to_delete = st.selectbox("选择要删除的文档", [d["文件名"] for d in docs], key="delete_select")
+            if st.button("确认删除", type="primary", use_container_width=True):
+                count = delete_document(to_delete)
+                st.success(f"已删除《{to_delete}》，移除 {count} 个片段。")
+                st.session_state.show_delete = False
+                st.rerun()
     else:
         st.info("知识库为空，请先上传论文。")
 
