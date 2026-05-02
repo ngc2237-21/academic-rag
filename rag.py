@@ -80,10 +80,32 @@ def delete_document(filename: str) -> int:
     return count
 
 
-def _generate_query_variants(query: str, llm_client, model: str) -> list[str]:
+def _generate_query_variants(query: str, llm_client, model: str,
+                              history: list = None, summary: str = "") -> list[str]:
+    context_parts = []
+    if summary:
+        context_parts.append(f"对话摘要：{summary}")
+    if history and len(history) >= 2:
+        recent_text = "\n".join(
+            f"{'用户' if m['role'] == 'user' else '助手'}: {m['content'][:300]}"
+            for m in history[-4:]
+        )
+        context_parts.append(f"最近对话：\n{recent_text}")
+
+    if context_parts:
+        prompt = (
+            f"{chr(10).join(context_parts)}\n\n"
+            f"当前问题：{query}\n\n"
+            f"为以上问题生成3个不同的检索查询变体"
+            f"（如果是基于历史的追问，请根据对话上下文将问题改写为完整的独立查询），"
+            f"每行一个，不要编号："
+        )
+    else:
+        prompt = f"为以下问题生成3个不同的检索查询变体，每行一个，不要编号：\n{query}"
+
     resp = llm_client.chat.completions.create(
         model=model,
-        messages=[{"role": "user", "content": f"为以下问题生成3个不同的检索查询变体，每行一个，不要编号：\n{query}"}],
+        messages=[{"role": "user", "content": prompt}],
         stream=False,
     )
     lines = [l.strip() for l in resp.choices[0].message.content.strip().splitlines() if l.strip()]
@@ -98,8 +120,10 @@ def _rerank(query: str, documents: list[str], top_n: int = 5) -> list[str]:
     return [d for _, d in scored[:top_n]]
 
 
-def retrieve_and_rerank(query: str, llm_client, model: str, n_results: int = 5) -> list[str]:
-    variants = _generate_query_variants(query, llm_client, model)
+def retrieve_and_rerank(query: str, llm_client, model: str, n_results: int = 5,
+                        history: list = None, summary: str = "") -> list[str]:
+    variants = _generate_query_variants(query, llm_client, model,
+                                         history=history, summary=summary)
     seen, candidates = set(), []
     for q in variants:
         for doc in retrieve(q, n_results=5):

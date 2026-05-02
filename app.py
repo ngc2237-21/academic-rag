@@ -90,7 +90,7 @@ os.makedirs(PAPERS_DIR, exist_ok=True)
 _llm = OpenAI(api_key=os.getenv("DEEPSEEK_API_KEY"), base_url="https://api.deepseek.com")
 CHAT_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
 
-SYSTEM_PROMPT = (
+BASE_SYSTEM_PROMPT = (
     "你是一个学术助手，只根据提供的论文片段回答问题。"
     "如果片段中没有相关信息，请明确说明无法从已有论文中找到答案，不要编造内容。"
     "重要格式要求：回答中出现的所有数学符号和公式必须用 $...$（行内公式）或 $$...$$（独立公式）包裹，"
@@ -98,11 +98,28 @@ SYSTEM_PROMPT = (
     "不要输出未经 $ 包裹的 LaTeX 命令。"
 )
 
+
+def _build_system_prompt() -> str:
+    """构建完整的 system prompt，包含对话摘要（如有）"""
+    summary = st.session_state.conversation_summary
+    if summary:
+        return BASE_SYSTEM_PROMPT + (
+            f"\n\n【前序对话摘要】\n{summary}\n"
+            f"以上是之前对话的摘要，你可以参考其中的上下文来理解用户的追问。"
+        )
+    return BASE_SYSTEM_PROMPT
+
 st.set_page_config(page_title="学术 RAG", layout="wide")
 st.title("学术论文问答系统")
 
+MAX_RECENT_TURNS = 3
+
 if "messages" not in st.session_state:
     st.session_state.messages = []
+if "conversation_summary" not in st.session_state:
+    st.session_state.conversation_summary = ""
+if "summarized_idx" not in st.session_state:
+    st.session_state.summarized_idx = 0
 
 # ── 侧边栏：论文管理 ──────────────────────────────────────────
 with st.sidebar:
@@ -139,6 +156,79 @@ with st.sidebar:
 
     st.caption(f"知识库共 {collection.count()} 个片段")
 
+def _get_memory_context():
+    """返回 (summary, recent_messages) 用于构建 prompt 和检索"""
+    history = [m for m in st.session_state.messages if m["role"] in ("user", "assistant")]
+    if history and history[-1]["role"] == "user":
+        history = history[:-1]
+
+    user_turns = sum(1 for m in history if m["role"] == "user")
+    if user_turns <= MAX_RECENT_TURNS:
+        return "", history
+
+    recent_user_count = 0
+    cutoff = len(history)
+    for i in range(len(history) - 1, -1, -1):
+        if history[i]["role"] == "user":
+            recent_user_count += 1
+        if recent_user_count >= MAX_RECENT_TURNS:
+            cutoff = i
+            break
+
+    recent = history[cutoff:]
+    return st.session_state.conversation_summary, recent
+
+
+def _update_summary():
+    """将超出 recent 窗口的旧轮次增量合并到 conversation_summary"""
+    msgs = st.session_state.messages
+    user_turns = sum(1 for m in msgs if m["role"] == "user")
+
+    if user_turns <= MAX_RECENT_TURNS:
+        return
+
+    recent_user_count = 0
+    cutoff = len(msgs)
+    for i in range(len(msgs) - 1, -1, -1):
+        if msgs[i]["role"] == "user":
+            recent_user_count += 1
+        if recent_user_count >= MAX_RECENT_TURNS:
+            cutoff = i
+            break
+
+    new_msgs = msgs[st.session_state.summarized_idx:cutoff]
+    if not new_msgs:
+        return
+
+    new_text = "\n".join(
+        f"{'用户' if m['role'] == 'user' else '助手'}: {m['content'][:300]}"
+        for m in new_msgs
+    )
+
+    existing = st.session_state.conversation_summary
+    if existing:
+        prompt = (
+            f"已有对话摘要：\n{existing}\n\n"
+            f"新增对话：\n{new_text}\n\n"
+            f"请将新增对话整合到已有摘要中，生成更新后的简洁摘要。"
+            f"保留关键的学术问题、方法论讨论、重要结论和未解决的疑问。250字以内。"
+        )
+    else:
+        prompt = (
+            f"对话内容：\n{new_text}\n\n"
+            f"请生成简洁摘要，保留关键的学术问题、方法论讨论、重要结论和未解决的疑问。250字以内。"
+        )
+
+    resp = _llm.chat.completions.create(
+        model=CHAT_MODEL,
+        messages=[{"role": "user", "content": prompt}],
+        stream=False,
+        max_tokens=350,
+    )
+    st.session_state.conversation_summary = resp.choices[0].message.content.strip()
+    st.session_state.summarized_idx = cutoff
+
+
 # ── 主区域：对话 ──────────────────────────────────────────────
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
@@ -150,17 +240,20 @@ if query := st.chat_input("输入问题..."):
         st.markdown(query)
 
     with st.chat_message("assistant"):
-        chunks = retrieve_and_rerank(query, _llm, CHAT_MODEL)
+        summary, recent = _get_memory_context()
+        chunks = retrieve_and_rerank(query, _llm, CHAT_MODEL,
+                                     history=recent, summary=summary)
         if not chunks:
             response = "知识库中暂无相关论文，请先上传论文。"
             st.markdown(response)
         else:
             context = "\n\n---\n\n".join(chunks)
-            api_messages = [
-
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": f"参考以下论文片段：\n\n{context}\n\n问题：{query}"},
-            ]
+            api_messages = [{"role": "system", "content": _build_system_prompt()}]
+            api_messages.extend(recent)
+            api_messages.append({
+                "role": "user",
+                "content": f"参考以下论文片段：\n\n{context}\n\n问题：{query}",
+            })
 
             def _stream():
                 for chunk in _llm.chat.completions.create(
@@ -172,3 +265,4 @@ if query := st.chat_input("输入问题..."):
             response = _wrap_latex_math(response)
 
     st.session_state.messages.append({"role": "assistant", "content": response})
+    _update_summary()
