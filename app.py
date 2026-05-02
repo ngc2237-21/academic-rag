@@ -307,6 +307,7 @@ for msg in st.session_state.messages:
         st.markdown(msg["content"])
 
 if query := st.chat_input("输入问题..."):
+    _update_summary()
     st.session_state.messages.append({"role": "user", "content": query})
     with st.chat_message("user"):
         st.markdown(query)
@@ -345,17 +346,18 @@ if query := st.chat_input("输入问题..."):
             })
 
             gen_t0 = time.perf_counter()
-
-            def _stream():
-                for chunk in _llm.chat.completions.create(
-                    model=CHAT_MODEL, messages=api_messages, stream=True
-                ):
-                    yield chunk.choices[0].delta.content or ""
-
-            response = st.write_stream(_stream())
-            response = _wrap_latex_math(response)
+            placeholder = st.empty()
+            collected = []
+            for chunk in _llm.chat.completions.create(
+                model=CHAT_MODEL, messages=api_messages, stream=True
+            ):
+                content = chunk.choices[0].delta.content or ""
+                collected.append(content)
+                placeholder.markdown("".join(collected))
+            response = _wrap_latex_math("".join(collected))
+            placeholder.markdown(response)
             gen_time = round(time.perf_counter() - gen_t0, 2)
             st.caption(f"💬 LLM 生成耗时: {gen_time:.1f}s")
 
     st.session_state.messages.append({"role": "assistant", "content": response})
-    _update_summary()
+    st.rerun()
