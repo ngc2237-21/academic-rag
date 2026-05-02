@@ -71,7 +71,6 @@ _ABS_TERMINAL = re.compile(
     r'^(?:Keywords?\s*:?|关键词|CCS\s+Concepts|AMS\s+Subject|索引|ACM\s+Reference)',
     re.IGNORECASE,
 )
-
 _reranker = FlagReranker('C:/Users/NGC2237/.cache/modelscope/hub/models/BAAI/bge-reranker-v2-m3', use_fp16=True)
 _reranker.model = _reranker.model.cuda().half()
 

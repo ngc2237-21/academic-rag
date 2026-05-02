@@ -1,6 +1,8 @@
 import os
 import re
 import shutil
+import subprocess
+import platform
 import time
 import streamlit as st
 from dotenv import load_dotenv
@@ -84,6 +86,21 @@ def _wrap_latex_math(text: str) -> str:
 
     return "".join(result)
 
+
+def _open_file(path: str) -> None:
+    """Open a file with the system default application."""
+    system = platform.system()
+    try:
+        if system == "Windows":
+            os.startfile(path)
+        elif system == "Darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+    except Exception as e:
+        st.error(f"无法打开文件: {e}")
+
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PAPERS_DIR = os.path.join(BASE_DIR, "papers")
 os.makedirs(PAPERS_DIR, exist_ok=True)
@@ -146,7 +163,20 @@ with st.sidebar:
 
     docs = list_documents()
     if docs:
-        st.dataframe(docs, use_container_width=True, hide_index=True)
+        for doc in docs:
+            c1, c2, c3 = st.columns([4, 1, 1])
+            with c1:
+                st.write(doc["文件名"])
+            with c2:
+                st.caption(f"{doc['段落数']} 段")
+            with c3:
+                if st.button("PDF", key=f"open_{doc['文件名']}"):
+                    pdf_path = os.path.join(PAPERS_DIR, doc["文件名"])
+                    if os.path.exists(pdf_path):
+                        _open_file(pdf_path)
+                    else:
+                        st.error(f"PDF 文件不存在: {pdf_path}")
+
         to_delete = st.selectbox("选择要删除的文档", [d["文件名"] for d in docs])
         if st.button("删除选中文档", type="primary", use_container_width=True):
             count = delete_document(to_delete)
