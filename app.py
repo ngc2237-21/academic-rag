@@ -1,6 +1,7 @@
 import os
 import re
 import shutil
+import time
 import streamlit as st
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -241,8 +242,25 @@ if query := st.chat_input("输入问题..."):
 
     with st.chat_message("assistant"):
         summary, recent = _get_memory_context()
-        chunks = retrieve_and_rerank(query, _llm, CHAT_MODEL,
-                                     history=recent, summary=summary)
+
+        # ── 检索阶段（带进度展示） ──────────────────────────
+        with st.status("检索相关论文片段...", expanded=True) as status:
+            def _retrieval_progress(stage, state, message, elapsed=None, details=None):
+                if state == "running":
+                    status.update(label=f"⏳ {message}")
+                elif state == "done":
+                    status.write(f"✅ {message}")
+                    if details and "variants" in details:
+                        for i, v in enumerate(details["variants"]):
+                            status.write(f"   • 变体{i + 1}: {v}")
+
+            result = retrieve_and_rerank(query, _llm, CHAT_MODEL,
+                                         history=recent, summary=summary,
+                                         on_progress=_retrieval_progress)
+            chunks = result["chunks"]
+            total_retrieval = sum(result["timings"].values())
+            status.update(label=f"检索完成 (总计 {total_retrieval:.1f}s)", state="complete")
+
         if not chunks:
             response = "知识库中暂无相关论文，请先上传论文。"
             st.markdown(response)
@@ -255,6 +273,8 @@ if query := st.chat_input("输入问题..."):
                 "content": f"参考以下论文片段：\n\n{context}\n\n问题：{query}",
             })
 
+            gen_t0 = time.perf_counter()
+
             def _stream():
                 for chunk in _llm.chat.completions.create(
                     model=CHAT_MODEL, messages=api_messages, stream=True
@@ -263,6 +283,8 @@ if query := st.chat_input("输入问题..."):
 
             response = st.write_stream(_stream())
             response = _wrap_latex_math(response)
+            gen_time = round(time.perf_counter() - gen_t0, 2)
+            st.caption(f"💬 LLM 生成耗时: {gen_time:.1f}s")
 
     st.session_state.messages.append({"role": "assistant", "content": response})
     _update_summary()

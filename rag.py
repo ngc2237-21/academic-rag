@@ -1,4 +1,5 @@
 import os
+import time
 import fitz  # PyMuPDF
 import chromadb
 import ollama
@@ -121,15 +122,54 @@ def _rerank(query: str, documents: list[str], top_n: int = 5) -> list[str]:
 
 
 def retrieve_and_rerank(query: str, llm_client, model: str, n_results: int = 5,
-                        history: list = None, summary: str = "") -> list[str]:
+                        history: list = None, summary: str = "",
+                        on_progress: callable = None) -> dict:
+    """返回 {"chunks": [...], "timings": {...}, "variants": [...]}"""
+    timings = {}
+
+    # 阶段 1: 查询变体生成
+    t0 = time.perf_counter()
+    if on_progress:
+        on_progress("variants", "running", "正在生成查询变体...")
     variants = _generate_query_variants(query, llm_client, model,
                                          history=history, summary=summary)
+    timings["variants"] = round(time.perf_counter() - t0, 2)
+    if on_progress:
+        on_progress("variants", "done",
+                    f"查询变体生成完成 ({timings['variants']:.1f}s)",
+                    timings["variants"],
+                    {"variants": variants})
+
+    # 阶段 2: 向量检索
+    t0 = time.perf_counter()
     seen, candidates = set(), []
-    for q in variants:
+    for i, q in enumerate(variants):
+        if on_progress:
+            on_progress("retrieval", "running",
+                        f"正在查询向量库 ({i + 1}/{len(variants)})...")
         for doc in retrieve(q, n_results=5):
             if doc not in seen:
                 seen.add(doc)
                 candidates.append(doc)
+    timings["retrieval"] = round(time.perf_counter() - t0, 2)
+    if on_progress:
+        on_progress("retrieval", "done",
+                    f"向量检索完成 — 获取 {len(candidates)} 个候选片段 ({timings['retrieval']:.1f}s)",
+                    timings["retrieval"],
+                    {"candidates": len(candidates)})
+
+    # 阶段 3: 重排序
+    t0 = time.perf_counter()
     if not candidates:
-        return []
-    return _rerank(query, candidates, top_n=n_results)
+        final = []
+    else:
+        if on_progress:
+            on_progress("rerank", "running", "正在重排序...")
+        final = _rerank(query, candidates, top_n=n_results)
+    timings["rerank"] = round(time.perf_counter() - t0, 2)
+    if on_progress:
+        on_progress("rerank", "done",
+                    f"重排序完成 — 保留 {len(final)} 个最相关片段 ({timings['rerank']:.1f}s)",
+                    timings["rerank"])
+
+    return {"chunks": final, "timings": timings, "variants": variants}
