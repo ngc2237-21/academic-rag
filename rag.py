@@ -14,6 +14,7 @@ EMBED_MODEL = "bge-m3"
 COLLECTION_NAME = "academic_papers"
 
 _reranker = FlagReranker('C:/Users/NGC2237/.cache/modelscope/hub/models/BAAI/bge-reranker-v2-m3', use_fp16=True)
+_reranker.model = _reranker.model.cuda().half()
 
 client = chromadb.PersistentClient(path=CHROMA_PATH)
 collection = client.get_or_create_collection(COLLECTION_NAME)
