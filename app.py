@@ -101,6 +101,34 @@ def _open_file(path: str) -> None:
         st.error(f"无法打开文件: {e}")
 
 
+@st.dialog("论文切片详情")
+def show_chunks_dialog(filename: str):
+    """弹窗查看论文的摘要和正文切片。"""
+    chunks_data = get_document_chunks(filename)
+    tab1, tab2 = st.tabs(["摘要", f"正文切片 ({len(chunks_data.get('chunks', []))} 段)"])
+    with tab1:
+        abstract = chunks_data.get("abstract")
+        if abstract:
+            st.markdown(abstract)
+        else:
+            st.caption("无摘要数据")
+    with tab2:
+        chunks = chunks_data.get("chunks", [])
+        if chunks:
+            for i, chunk in enumerate(chunks):
+                if isinstance(chunk, dict):
+                    parts = [chunk.get("section", ""), chunk.get("type", ""), chunk.get("label", "")]
+                    meta = " · ".join(p for p in parts if p)
+                    text = chunk.get("text", "")
+                else:
+                    meta, text = "", chunk
+                with st.container(border=True):
+                    st.caption(f"[{i}] {meta}" if meta else f"[{i}]")
+                    st.write(text)
+        else:
+            st.caption("无切片数据")
+
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PAPERS_DIR = os.path.join(BASE_DIR, "papers")
 os.makedirs(PAPERS_DIR, exist_ok=True)
@@ -138,6 +166,8 @@ if "conversation_summary" not in st.session_state:
     st.session_state.conversation_summary = ""
 if "summarized_idx" not in st.session_state:
     st.session_state.summarized_idx = 0
+if "view_target" not in st.session_state:
+    st.session_state.view_target = None
 
 # ── 侧边栏：论文管理 ──────────────────────────────────────────
 with st.sidebar:
@@ -175,10 +205,6 @@ with st.sidebar:
 
         if "rename_target" not in st.session_state:
             st.session_state.rename_target = None
-        if "delete_target" not in st.session_state:
-            st.session_state.delete_target = None
-        if "view_target" not in st.session_state:
-            st.session_state.view_target = None
         if "menu_target" not in st.session_state:
             st.session_state.menu_target = None
 
@@ -200,7 +226,7 @@ with st.sidebar:
 
                 if st.session_state.menu_target == doc["文件名"]:
                     with st.container():
-                        mc1, mc2, mc3, mc4 = st.columns(4)
+                        mc1, mc2, mc3 = st.columns(3)
                         with mc1:
                             if st.button("PDF", key=f"open_{doc['文件名']}"):
                                 pdf_path = os.path.join(PAPERS_DIR, doc["文件名"])
@@ -211,22 +237,13 @@ with st.sidebar:
                         with mc2:
                             if st.button("✏️", key=f"rename_btn_{doc['文件名']}", help="重命名"):
                                 st.session_state.rename_target = doc["文件名"] if st.session_state.rename_target != doc["文件名"] else None
-                                st.session_state.delete_target = None
                                 st.session_state.view_target = None
                                 st.session_state.menu_target = None
                                 st.rerun()
                         with mc3:
-                            if st.button("🗑️", key=f"delete_btn_{doc['文件名']}", help="删除"):
-                                st.session_state.delete_target = doc["文件名"] if st.session_state.delete_target != doc["文件名"] else None
-                                st.session_state.rename_target = None
-                                st.session_state.view_target = None
-                                st.session_state.menu_target = None
-                                st.rerun()
-                        with mc4:
                             if st.button("📄", key=f"view_btn_{doc['文件名']}", help="查看切片"):
                                 st.session_state.view_target = doc["文件名"] if st.session_state.view_target != doc["文件名"] else None
                                 st.session_state.rename_target = None
-                                st.session_state.delete_target = None
                                 st.session_state.menu_target = None
                                 st.rerun()
 
@@ -249,30 +266,54 @@ with st.sidebar:
                                 st.session_state.rename_target = None
                                 st.rerun()
 
-                if st.session_state.delete_target == doc["文件名"]:
-                    with st.container():
-                        confirmed = st.checkbox("确认删除", key=f"delete_confirm_{doc['文件名']}")
-                        if st.button("确认删除", key=f"delete_exec_{doc['文件名']}", type="primary", use_container_width=True, disabled=not confirmed):
-                            count = delete_document(doc["文件名"])
-                            st.success(f"已删除《{doc['文件名']}》，移除 {count} 个片段。")
-                            st.session_state.delete_target = None
-                            st.rerun()
+        # ── 批量删除 ──────────────────────────────────────
+        if "show_delete" not in st.session_state:
+            st.session_state.show_delete = False
+        if st.button("🗑️ 删除论文", key="toggle_delete", use_container_width=True):
+            st.session_state.show_delete = not st.session_state.show_delete
 
-                if st.session_state.view_target == doc["文件名"]:
-                    with st.container():
-                        chunks_data = get_document_chunks(doc["文件名"])
-                        if chunks_data["abstract"]:
-                            st.caption(f"摘要（1 段）")
-                            st.text(chunks_data["abstract"][:500])
-                        if chunks_data["chunks"]:
-                            st.caption(f"正文切片（共 {len(chunks_data['chunks'])} 段）")
-                            for i, chunk in enumerate(chunks_data["chunks"]):
-                                st.text(f"[{i}] {chunk[:200]}..." if len(chunk) > 200 else f"[{i}] {chunk}")
-                        if st.button("收起", key=f"view_close_{doc['文件名']}", use_container_width=True):
-                            st.session_state.view_target = None
-                            st.rerun()
+        if st.session_state.show_delete:
+            st.divider()
+            st.subheader("删除论文")
+            delete_search = st.text_input("搜索要删除的论文", placeholder="输入文件名关键词...", key="delete_search", label_visibility="collapsed")
+            delete_filtered = [d for d in docs if delete_search.lower() in d["文件名"].lower()] if delete_search else docs
+
+            # 全选/取消全选必须在 checkbox 渲染之前处理
+            if "_delete_toggle" in st.session_state:
+                do_select = st.session_state.pop("_delete_toggle")
+                for doc in delete_filtered:
+                    st.session_state[f"del_{doc['文件名']}"] = do_select
+
+            if delete_search and not delete_filtered:
+                st.caption("无匹配结果")
+            else:
+                selected = {}
+                for doc in delete_filtered:
+                    selected[doc["文件名"]] = st.checkbox(doc["文件名"], key=f"del_{doc['文件名']}")
+                selected_files = [k for k, v in selected.items() if v]
+
+                col1, col2 = st.columns(2)
+                with col1:
+                    all_checked = all(selected.values())
+                    if st.button("全选" if not all_checked else "取消全选", key="toggle_all_delete", use_container_width=True):
+                        st.session_state._delete_toggle = not all_checked
+                        st.rerun()
+                with col2:
+                    disabled = len(selected_files) == 0
+                    label = f"删除已选 ({len(selected_files)} 篇)" if selected_files else "删除已选"
+                    if st.button(label, key="batch_delete_exec", type="primary", use_container_width=True, disabled=disabled):
+                        total = 0
+                        for f in selected_files:
+                            total += delete_document(f)
+                        st.success(f"已删除 {len(selected_files)} 篇论文，共移除 {total} 个片段。")
+                        st.session_state.show_delete = False
+                        st.rerun()
 
     st.caption(f"知识库共 {collection.count()} 个片段，{abstract_collection.count()} 篇论文摘要")
+
+if st.session_state.view_target:
+    show_chunks_dialog(st.session_state.view_target)
+    st.session_state.view_target = None
 
 def _get_memory_context():
     """返回 (summary, recent_messages) 用于构建 prompt 和检索"""
