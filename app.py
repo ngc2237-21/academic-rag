@@ -7,7 +7,7 @@ import time
 import streamlit as st
 from dotenv import load_dotenv
 from openai import OpenAI
-from rag import ingest_pdf, retrieve, retrieve_and_rerank, collection, abstract_collection, list_documents, delete_document, rename_document
+from rag import ingest_pdf, retrieve, retrieve_and_rerank, collection, abstract_collection, list_documents, delete_document, rename_document, get_document_chunks
 
 load_dotenv()
 
@@ -145,6 +145,7 @@ with st.sidebar:
 
     if "uploader_key" not in st.session_state:
         st.session_state.uploader_key = 0
+
     uploaded_files = st.file_uploader(
         "上传 PDF", type="pdf", accept_multiple_files=True,
         key=f"pdf_uploader_{st.session_state.uploader_key}",
@@ -164,67 +165,112 @@ with st.sidebar:
             st.session_state.uploader_key += 1
             st.rerun()
 
-    st.divider()
-    st.subheader("已导入文档")
-
     docs = list_documents()
-    if docs:
-        for doc in docs:
-            c1, c2, c3 = st.columns([4, 1, 1])
-            with c1:
-                st.write(doc["文件名"])
-            with c2:
-                st.caption(f"{doc['段落数']} 段")
-            with c3:
-                if st.button("PDF", key=f"open_{doc['文件名']}"):
-                    pdf_path = os.path.join(PAPERS_DIR, doc["文件名"])
-                    if os.path.exists(pdf_path):
-                        _open_file(pdf_path)
-                    else:
-                        st.error(f"PDF 文件不存在: {pdf_path}")
-
-        # ── 重命名 & 删除按需展开 ──────────────────────────
-        if "show_rename" not in st.session_state:
-            st.session_state.show_rename = False
-        if "show_delete" not in st.session_state:
-            st.session_state.show_delete = False
-
-        col_a, col_b = st.columns(2)
-        with col_a:
-            if st.button("✏️ 重命名", use_container_width=True):
-                st.session_state.show_rename = not st.session_state.show_rename
-                st.session_state.show_delete = False
-        with col_b:
-            if st.button("🗑️ 删除", use_container_width=True):
-                st.session_state.show_delete = not st.session_state.show_delete
-                st.session_state.show_rename = False
-
-        if st.session_state.show_rename:
-            st.divider()
-            st.subheader("重命名文档")
-            to_rename = st.selectbox("选择要重命名的文档", [d["文件名"] for d in docs], key="rename_select")
-            new_name = st.text_input("新文件名", key="rename_input", placeholder="输入新文件名（可选 .pdf 后缀）")
-            if st.button("确认重命名", use_container_width=True):
-                if not new_name.strip():
-                    st.error("请输入新文件名。")
-                elif rename_document(to_rename, new_name.strip()):
-                    st.success(f"已重命名为 {new_name.strip() if new_name.strip().endswith('.pdf') else new_name.strip() + '.pdf'}")
-                    st.session_state.show_rename = False
-                    st.rerun()
-                else:
-                    st.error("重命名失败：文件不存在、目标文件名已存在，或新旧名称相同。")
-
-        if st.session_state.show_delete:
-            st.divider()
-            st.subheader("删除文档")
-            to_delete = st.selectbox("选择要删除的文档", [d["文件名"] for d in docs], key="delete_select")
-            if st.button("确认删除", type="primary", use_container_width=True):
-                count = delete_document(to_delete)
-                st.success(f"已删除《{to_delete}》，移除 {count} 个片段。")
-                st.session_state.show_delete = False
-                st.rerun()
-    else:
+    if not docs:
         st.info("知识库为空，请先上传论文。")
+    else:
+        st.divider()
+        st.subheader("已导入文档")
+        search_term = st.text_input("搜索论文", placeholder="输入文件名关键词过滤...", key="search_papers", label_visibility="collapsed")
+
+        if "rename_target" not in st.session_state:
+            st.session_state.rename_target = None
+        if "delete_target" not in st.session_state:
+            st.session_state.delete_target = None
+        if "view_target" not in st.session_state:
+            st.session_state.view_target = None
+        if "menu_target" not in st.session_state:
+            st.session_state.menu_target = None
+
+        filtered_docs = [d for d in docs if search_term.lower() in d["文件名"].lower()] if search_term else docs
+
+        if search_term and not filtered_docs:
+            st.caption("无匹配结果")
+        else:
+            for doc in filtered_docs:
+                c1, c2, c3 = st.columns([4, 0.8, 0.5])
+                with c1:
+                    st.write(doc["文件名"])
+                with c2:
+                    st.caption(f"{doc['段落数']} 段")
+                with c3:
+                    if st.button("⋮", key=f"menu_{doc['文件名']}", help="操作"):
+                        st.session_state.menu_target = doc["文件名"] if st.session_state.menu_target != doc["文件名"] else None
+                        st.rerun()
+
+                if st.session_state.menu_target == doc["文件名"]:
+                    with st.container():
+                        mc1, mc2, mc3, mc4 = st.columns(4)
+                        with mc1:
+                            if st.button("PDF", key=f"open_{doc['文件名']}"):
+                                pdf_path = os.path.join(PAPERS_DIR, doc["文件名"])
+                                if os.path.exists(pdf_path):
+                                    _open_file(pdf_path)
+                                else:
+                                    st.error(f"PDF 文件不存在: {pdf_path}")
+                        with mc2:
+                            if st.button("✏️", key=f"rename_btn_{doc['文件名']}", help="重命名"):
+                                st.session_state.rename_target = doc["文件名"] if st.session_state.rename_target != doc["文件名"] else None
+                                st.session_state.delete_target = None
+                                st.session_state.view_target = None
+                                st.session_state.menu_target = None
+                                st.rerun()
+                        with mc3:
+                            if st.button("🗑️", key=f"delete_btn_{doc['文件名']}", help="删除"):
+                                st.session_state.delete_target = doc["文件名"] if st.session_state.delete_target != doc["文件名"] else None
+                                st.session_state.rename_target = None
+                                st.session_state.view_target = None
+                                st.session_state.menu_target = None
+                                st.rerun()
+                        with mc4:
+                            if st.button("📄", key=f"view_btn_{doc['文件名']}", help="查看切片"):
+                                st.session_state.view_target = doc["文件名"] if st.session_state.view_target != doc["文件名"] else None
+                                st.session_state.rename_target = None
+                                st.session_state.delete_target = None
+                                st.session_state.menu_target = None
+                                st.rerun()
+
+                if st.session_state.rename_target == doc["文件名"]:
+                    with st.container():
+                        new_name = st.text_input("新文件名", key=f"rename_input_{doc['文件名']}", placeholder="输入新文件名（可选 .pdf 后缀）")
+                        rc1, rc2 = st.columns(2)
+                        with rc1:
+                            if st.button("确认", key=f"rename_confirm_{doc['文件名']}", use_container_width=True):
+                                if not new_name.strip():
+                                    st.error("请输入新文件名。")
+                                elif rename_document(doc["文件名"], new_name.strip()):
+                                    st.success(f"已重命名为 {new_name.strip() if new_name.strip().endswith('.pdf') else new_name.strip() + '.pdf'}")
+                                    st.session_state.rename_target = None
+                                    st.rerun()
+                                else:
+                                    st.error("重命名失败：文件不存在、目标文件名已存在，或新旧名称相同。")
+                        with rc2:
+                            if st.button("取消", key=f"rename_cancel_{doc['文件名']}", use_container_width=True):
+                                st.session_state.rename_target = None
+                                st.rerun()
+
+                if st.session_state.delete_target == doc["文件名"]:
+                    with st.container():
+                        confirmed = st.checkbox("确认删除", key=f"delete_confirm_{doc['文件名']}")
+                        if st.button("确认删除", key=f"delete_exec_{doc['文件名']}", type="primary", use_container_width=True, disabled=not confirmed):
+                            count = delete_document(doc["文件名"])
+                            st.success(f"已删除《{doc['文件名']}》，移除 {count} 个片段。")
+                            st.session_state.delete_target = None
+                            st.rerun()
+
+                if st.session_state.view_target == doc["文件名"]:
+                    with st.container():
+                        chunks_data = get_document_chunks(doc["文件名"])
+                        if chunks_data["abstract"]:
+                            st.caption(f"摘要（1 段）")
+                            st.text(chunks_data["abstract"][:500])
+                        if chunks_data["chunks"]:
+                            st.caption(f"正文切片（共 {len(chunks_data['chunks'])} 段）")
+                            for i, chunk in enumerate(chunks_data["chunks"]):
+                                st.text(f"[{i}] {chunk[:200]}..." if len(chunk) > 200 else f"[{i}] {chunk}")
+                        if st.button("收起", key=f"view_close_{doc['文件名']}", use_container_width=True):
+                            st.session_state.view_target = None
+                            st.rerun()
 
     st.caption(f"知识库共 {collection.count()} 个片段，{abstract_collection.count()} 篇论文摘要")
 

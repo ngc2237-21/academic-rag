@@ -307,6 +307,25 @@ def list_documents() -> list[dict]:
     return [{"文件名": k, "段落数": v} for k, v in sorted(counts.items())]
 
 
+def get_document_chunks(filename: str) -> dict:
+    """返回指定文档的摘要和正文切片列表。"""
+    abs_result = abstract_collection.get(
+        where={"source": filename},
+        include=["documents"],
+    )
+    abstract = None
+    if abs_result["documents"]:
+        abstract = abs_result["documents"][0]
+
+    chunks_result = collection.get(
+        where={"source": filename},
+        include=["documents"],
+    )
+    chunks = chunks_result["documents"] or []
+
+    return {"abstract": abstract, "chunks": chunks}
+
+
 def delete_document(filename: str) -> int:
     existing = collection.get(where={"source": filename})
     if not existing["ids"]:
