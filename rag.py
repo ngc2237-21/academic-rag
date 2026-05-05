@@ -2,11 +2,14 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+# FlagEmbedding 必须在其他可能初始化 CUDA 的库之前导入
+from FlagEmbedding import FlagReranker
+
 import fitz  # PyMuPDF
 import chromadb
 import ollama
 #from sentence_transformers import CrossEncoder
-from FlagEmbedding import FlagReranker
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -71,8 +74,21 @@ _ABS_TERMINAL = re.compile(
     r'^(?:Keywords?\s*:?|关键词|CCS\s+Concepts|AMS\s+Subject|索引|ACM\s+Reference)',
     re.IGNORECASE,
 )
-_reranker = FlagReranker('C:/Users/NGC2237/.cache/modelscope/hub/models/BAAI/bge-reranker-v2-m3', use_fp16=True)
-_reranker.model = _reranker.model.cuda().half()
+_reranker = None
+
+
+def _get_reranker():
+    global _reranker
+    if _reranker is None:
+        import torch
+        use_cuda = torch.cuda.is_available() and torch.cuda.device_count() > 0
+        _reranker = FlagReranker(
+            'C:/Users/NGC2237/.cache/modelscope/hub/models/BAAI/bge-reranker-v2-m3',
+            use_fp16=use_cuda,
+        )
+        if use_cuda:
+            _reranker.model = _reranker.model.cuda().half()
+    return _reranker
 
 client = chromadb.PersistentClient(path=CHROMA_PATH)
 collection = client.get_or_create_collection(COLLECTION_NAME)
@@ -251,7 +267,7 @@ def retrieve(query: str, n_results: int = 5) -> list[str]:
 
 
 def _route_by_abstracts(query: str, top_k: int = 3) -> list[str]:
-    """Stage 1 retrieval: find relevant papers by abstract similarity."""
+    """(保留兼容) 硬过滤路由。新代码应使用 _score_by_abstracts + 软加权。"""
     if abstract_collection.count() == 0:
         return []
     q_embed = embed([query])[0]
@@ -262,6 +278,19 @@ def _route_by_abstracts(query: str, top_k: int = 3) -> list[str]:
     if not results["metadatas"] or not results["metadatas"][0]:
         return []
     return [m["source"] for m in results["metadatas"][0]]
+
+
+def _compute_dynamic_topk() -> int:
+    """动态计算摘要路由的 top_k：规模越大覆盖面越广，但有上下界。
+
+    公式: max(3, min(ceil(n * 0.4), 12))
+    5 篇→3, 18 篇→7, 50 篇→12, 100+ 篇→12
+    """
+    n = abstract_collection.count()
+    if n == 0:
+        return 0
+    import math
+    return max(3, min(math.ceil(n * 0.4), 12))
 
 
 def rename_document(old_name: str, new_name: str) -> bool:
@@ -365,18 +394,29 @@ def _generate_query_variants(query: str, llm_client, model: str,
     else:
         prompt = f"为以下问题生成3个不同的检索查询变体，每行一个，不要编号：\n{query}"
 
-    resp = llm_client.chat.completions.create(
-        model=model,
-        messages=[{"role": "user", "content": prompt}],
-        stream=False,
-    )
-    lines = [l.strip() for l in resp.choices[0].message.content.strip().splitlines() if l.strip()]
-    return list(dict.fromkeys([query] + lines[:3]))
+    max_retries = 3
+    for attempt in range(max_retries):
+        try:
+            resp = llm_client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": prompt}],
+                stream=False,
+            )
+            lines = [l.strip() for l in resp.choices[0].message.content.strip().splitlines() if l.strip()]
+            return list(dict.fromkeys([query] + lines[:3]))
+        except Exception as e:
+            if attempt < max_retries - 1:
+                import time
+                time.sleep(1.0 * (attempt + 1))
+                continue
+            # 最后一次失败，返回原始查询作为降级方案
+            print(f"\n  [warn] 变体生成失败(已重试{max_retries}次): {e}")
+            return [query]
 
 
 def _rerank(query: str, documents: list[str], top_n: int = 5) -> list[str]:
     pairs = [[query, doc] for doc in documents]
-    scores = _reranker.compute_score(pairs, normalize=True)
+    scores = _get_reranker().compute_score(pairs, normalize=True)
     scored = [(float(s), d) for s, d in zip(scores, documents) if float(s) >= 0.1]
     scored.sort(key=lambda x: x[0], reverse=True)
     return [d for _, d in scored[:top_n]]
@@ -401,48 +441,68 @@ def retrieve_and_rerank(query: str, llm_client, model: str, n_results: int = 5,
                     timings["variants"],
                     {"variants": variants})
 
-    # 阶段 2: 摘要路由 — 找到相关论文
+    # 阶段 2: 摘要评分 + 动态 top_k — 软加权（不硬过滤）
     t0 = time.perf_counter()
     if on_progress:
-        on_progress("abstract_routing", "running", "正在通过摘要检索相关论文...")
-    target_sources = _route_by_abstracts(query, top_k=3)
+        on_progress("abstract_routing", "running", "正在通过摘要评估论文相关性...")
+    boost_papers = _route_by_abstracts(query, top_k=_compute_dynamic_topk())
     timings["abstract_routing"] = round(time.perf_counter() - t0, 2)
     if on_progress:
-        if target_sources:
-            msg = f"摘要路由 — 匹配 {len(target_sources)} 篇论文，缩小检索范围"
-        else:
-            msg = "摘要路由 — 无匹配，回退全库检索"
-        on_progress("abstract_routing", "done", msg, timings["abstract_routing"])
+        on_progress("abstract_routing", "done",
+                    f"摘要评分完成 — {abstract_collection.count()} 篇论文中加权 {len(boost_papers)} 篇",
+                    timings["abstract_routing"])
 
-    # 阶段 3: 向量检索（并行，可选按论文过滤）
+    # 阶段 3: 向量检索 — 全库检索 + 加权论文额外检索，合并去重
     t0 = time.perf_counter()
-    where_clause = {"source": {"$in": target_sources}} if target_sources else None
     if on_progress:
         on_progress("retrieval", "running",
                     f"正在并行查询向量库 ({len(variants)} 个变体)...")
 
-    def _retrieve_one(q: str) -> list[str]:
+    def _retrieve_one(q: str):
         q_embed = embed([q])[0]
-        results = collection.query(
-            query_embeddings=[q_embed], n_results=5, where=where_clause,
-        )
-        return results["documents"][0]
+        # 全库检索（保证召回）
+        r_all = collection.query(query_embeddings=[q_embed], n_results=5)
+        docs = list(r_all["documents"][0])
+        srcs = [m["source"] for m in r_all.get("metadatas", [[]])[0]]
+        # 加权论文额外检索（保证高相关论文不被淹没）
+        if boost_papers:
+            r_boost = collection.query(
+                query_embeddings=[q_embed], n_results=3,
+                where={"source": {"$in": boost_papers}},
+            )
+            docs_extra = list(r_boost["documents"][0])
+            srcs_extra = [m["source"] for m in r_boost.get("metadatas", [[]])[0]]
+        else:
+            docs_extra, srcs_extra = [], []
+        return docs, srcs, docs_extra, srcs_extra
 
     with ThreadPoolExecutor(max_workers=len(variants)) as executor:
         futures = {executor.submit(_retrieve_one, q): q for q in variants}
-        seen, candidates = set(), []
+        seen = set()
+        boosted_candidates, other_candidates = [], []
         for future in as_completed(futures):
-            for doc in future.result():
+            docs, srcs, docs_extra, srcs_extra = future.result()
+            # 加权论文的额外结果优先插入
+            for doc, src in zip(docs_extra, srcs_extra):
                 if doc not in seen:
                     seen.add(doc)
-                    candidates.append(doc)
+                    boosted_candidates.append(doc)
+            for doc, src in zip(docs, srcs):
+                if doc not in seen:
+                    seen.add(doc)
+                    if src in boost_papers:
+                        boosted_candidates.append(doc)
+                    else:
+                        other_candidates.append(doc)
+    # 加权论文候选排前，确保不被截断
+    candidates = boosted_candidates + other_candidates
 
     timings["retrieval"] = round(time.perf_counter() - t0, 2)
     if on_progress:
         on_progress("retrieval", "done",
-                    f"向量检索完成 — 获取 {len(candidates)} 个候选片段 ({timings['retrieval']:.1f}s)",
+                    f"向量检索完成 — 获取 {len(candidates)} 个候选 (加权 {len(boosted_candidates)} 个, 其他 {len(other_candidates)} 个, {timings['retrieval']:.1f}s)",
                     timings["retrieval"],
-                    {"candidates": len(candidates)})
+                    {"candidates": len(candidates), "boosted": len(boosted_candidates)})
 
     # 阶段 4: 重排序
     t0 = time.perf_counter()
