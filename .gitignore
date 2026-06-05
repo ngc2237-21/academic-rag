@@ -1,0 +1,49 @@
+# API keys
+.env
+
+# Database
+chroma_db/
+
+# Graph data (generated)
+graph_data/
+
+# Python
+__pycache__/
+*.pyc
+
+# IDE
+.claude/
+.idea/
+.vscode/
+
+# Papers & outputs (user data)
+papers/
+*.tar.gz
+test_graph.html
+
+# Test scripts
+test_chunk.py
+test_entity_extraction.py
+test_marker.py
+_test_got_ocr.py
+_test_math_fix.py
+
+# Resume / docs (not runtime)
+PROJECT_SUMMARY.md
+RESUME.md
+RESUME_PSI.md
+
+# Paper md files at root (accidental copies)
+AAAI2024_To_Journal.md
+ICML-2021-07-01.md
+
+# Old / unused
+pdf_converter.py
+rag.py
+rag_old.py
+
+# Evaluation scripts
+eval/
+_train_data/
+train_data/
+ocr_pipeline/

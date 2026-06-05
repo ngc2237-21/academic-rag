@@ -7,9 +7,16 @@ import time
 import streamlit as st
 from dotenv import load_dotenv
 from openai import OpenAI
-from rag import ingest_pdf, retrieve, retrieve_and_rerank, collection, abstract_collection, list_documents, delete_document, rename_document, get_document_chunks
+from graphrag.ingest import ingest_pdf
+from graphrag.retriever import retrieve, retrieve_and_rerank
+from graphrag.document_manager import list_documents, delete_document, rename_document, get_document_chunks
 
 load_dotenv()
+
+import chromadb
+_collection = chromadb.PersistentClient(
+    path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "chroma_db")
+).get_or_create_collection("academic_papers")
 
 # ── LaTeX 数学公式渲染处理 ────────────────────────────────────────
 # 匹配 LaTeX 数学命令: \命令名 + 可选的大括号参数 + 可选的下标/上标
@@ -103,38 +110,66 @@ def _open_file(path: str) -> None:
 
 @st.dialog("论文切片详情")
 def show_chunks_dialog(filename: str):
-    """弹窗查看论文的摘要和正文切片。"""
+    """弹窗查看论文的正文切片。"""
     chunks_data = get_document_chunks(filename)
-    tab1, tab2 = st.tabs(["摘要", f"正文切片 ({len(chunks_data.get('chunks', []))} 段)"])
-    with tab1:
-        abstract = chunks_data.get("abstract")
-        if abstract:
-            st.markdown(abstract)
-        else:
-            st.caption("无摘要数据")
-    with tab2:
-        chunks = chunks_data.get("chunks", [])
-        if chunks:
-            for i, chunk in enumerate(chunks):
-                if isinstance(chunk, dict):
-                    parts = [chunk.get("section", ""), chunk.get("type", ""), chunk.get("label", "")]
-                    meta = " · ".join(p for p in parts if p)
-                    text = chunk.get("text", "")
-                else:
-                    meta, text = "", chunk
-                with st.container(border=True):
-                    st.caption(f"[{i}] {meta}" if meta else f"[{i}]")
-                    st.write(text)
-        else:
-            st.caption("无切片数据")
+    chunks = chunks_data.get("chunks", [])
+    if chunks:
+        for i, chunk in enumerate(chunks):
+            if isinstance(chunk, dict):
+                meta = chunk.get("section", "")
+                text = chunk.get("text", "")
+            else:
+                meta, text = "", chunk
+            with st.container(border=True):
+                st.caption(f"[{i}] {meta}" if meta else f"[{i}]")
+                st.write(text)
+    else:
+        st.caption("无切片数据")
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PAPERS_DIR = os.path.join(BASE_DIR, "papers")
 os.makedirs(PAPERS_DIR, exist_ok=True)
 
-_llm = OpenAI(api_key=os.getenv("DEEPSEEK_API_KEY"), base_url="https://api.deepseek.com")
-CHAT_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+# ── LLM 配置（通过 .env 覆盖）──────────────────────────────
+# 对话 LLM（用于问答生成）
+CHAT_API_KEY = os.getenv("CHAT_API_KEY", "")
+CHAT_BASE_URL = os.getenv("CHAT_BASE_URL", "")
+CHAT_MODEL = os.getenv("CHAT_MODEL", "")
+
+# 实体提取 LLM（用于入库时的实体/关系抽取）
+EXTRACT_API_KEY = os.getenv("EXTRACT_API_KEY", os.getenv("CHAT_API_KEY", ""))
+EXTRACT_BASE_URL = os.getenv("EXTRACT_BASE_URL", CHAT_BASE_URL)
+EXTRACT_MODEL = os.getenv("EXTRACT_MODEL", CHAT_MODEL)
+
+_llm = None
+_llm_extract = None
+
+
+def _get_chat_llm():
+    """延迟初始化对话 LLM 客户端。"""
+    global _llm
+    if _llm is None:
+        if not CHAT_API_KEY or not CHAT_BASE_URL:
+            raise RuntimeError(
+                "未配置对话 LLM。请在 .env 中设置 CHAT_API_KEY、CHAT_BASE_URL、CHAT_MODEL"
+            )
+        _llm = OpenAI(api_key=CHAT_API_KEY, base_url=CHAT_BASE_URL)
+    return _llm
+
+
+def _get_extract_llm():
+    """延迟初始化实体提取 LLM 客户端。"""
+    global _llm_extract
+    if _llm_extract is None:
+        key = EXTRACT_API_KEY
+        url = EXTRACT_BASE_URL
+        if not key or not url:
+            raise RuntimeError(
+                "未配置实体提取 LLM。请在 .env 中设置 EXTRACT_API_KEY、EXTRACT_BASE_URL、EXTRACT_MODEL"
+            )
+        _llm_extract = OpenAI(api_key=key, base_url=url)
+    return _llm_extract
 
 BASE_SYSTEM_PROMPT = (
     "你是一个学术助手，只根据提供的论文片段回答问题。"
@@ -189,7 +224,7 @@ with st.sidebar:
                 dest = os.path.join(PAPERS_DIR, f.name)
                 with open(dest, "wb") as out:
                     out.write(f.read())
-                count = ingest_pdf(dest)
+                count = ingest_pdf(dest, _get_extract_llm(), EXTRACT_MODEL)
                 msgs.append(f"{f.name}: {'已存在，跳过' if count == 0 else f'导入 {count} 个片段'}")
             st.success("\n".join(msgs))
             st.session_state.uploader_key += 1
@@ -309,7 +344,7 @@ with st.sidebar:
                         st.session_state.show_delete = False
                         st.rerun()
 
-    st.caption(f"知识库共 {collection.count()} 个片段，{abstract_collection.count()} 篇论文摘要")
+    st.caption(f"知识库共 {_collection.count()} 个片段")
 
 if st.session_state.view_target:
     show_chunks_dialog(st.session_state.view_target)
@@ -378,7 +413,7 @@ def _update_summary():
             f"请生成简洁摘要，保留关键的学术问题、方法论讨论、重要结论和未解决的疑问。250字以内。"
         )
 
-    resp = _llm.chat.completions.create(
+    resp = _get_chat_llm().chat.completions.create(
         model=CHAT_MODEL,
         messages=[{"role": "user", "content": prompt}],
         stream=False,
@@ -413,7 +448,7 @@ if query := st.chat_input("输入问题..."):
                         for i, v in enumerate(details["variants"]):
                             status.write(f"   • 变体{i + 1}: {v}")
 
-            result = retrieve_and_rerank(query, _llm, CHAT_MODEL,
+            result = retrieve_and_rerank(query, _get_chat_llm(), CHAT_MODEL,
                                          history=recent, summary=summary,
                                          on_progress=_retrieval_progress)
             chunks = result["chunks"]
@@ -435,7 +470,7 @@ if query := st.chat_input("输入问题..."):
             gen_t0 = time.perf_counter()
             placeholder = st.empty()
             collected = []
-            for chunk in _llm.chat.completions.create(
+            for chunk in _get_chat_llm().chat.completions.create(
                 model=CHAT_MODEL, messages=api_messages, stream=True
             ):
                 content = chunk.choices[0].delta.content or ""
@@ -447,4 +482,4 @@ if query := st.chat_input("输入问题..."):
             st.caption(f"💬 LLM 生成耗时: {gen_time:.1f}s")
 
     st.session_state.messages.append({"role": "assistant", "content": response})
-    st.rerun()
+    #st.rerun()
