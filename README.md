@@ -44,8 +44,6 @@ CHAT_MODEL=gpt-4o
 streamlit run app.py
 ```
 
-浏览器打开 `http://localhost:8501`。
-
 ### 4. 上传论文
 
 - 侧边栏上传 PDF → 自动 Marker OCR → 分块 → 实体提取 → 图谱构建
@@ -74,7 +72,7 @@ app.py                  # Streamlit Web UI
 
 ### 自研 Section-Aware 分块器
 
-对数学公式、表格、伪代码做保护性切割，公式与上下文自动合并，表格独立成块时携带引语前缀。兼容 OCR 输出的 `**粗体**` 隐式标题和 `<sup>` 元数据误检测。
+对数学公式、表格、伪代码做保护性切割，公式与上下文自动合并，表格独立成块时携带引语前缀。
 
 ### 四阶段混合检索
 
@@ -106,6 +104,3 @@ Embedding (BGE-M3) 和 Reranker (BGE-Reranker-v2-m3) 本地 GPU 加载，零外�
 | LLM | OpenAI 兼容 API |
 | UI | Streamlit |
 
-## License
-
-MIT
